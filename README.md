@@ -1,179 +1,92 @@
-# Orgon Map - Сервис мониторинга пиров нод
+# Orgon Map — лёгкий краулер пиров
 
-Сервис на Go для автоматического обнаружения и мониторинга пиров в сети Orgon.
+Минимальный сервис на Go, который хранит список пиров в PostgreSQL, периодически опрашивает их и автоматически расширяет карту сети. Весь код по-прежнему в одном файле `main.go`, но данные переживают перезапуски благодаря базе.
 
-## Функционал
-
-- 🔍 Автоматический опрос нод каждый час
-- 💾 Хранение информации о пирах в PostgreSQL
-- 🌐 REST API для управления пирами
-- 🔄 Рекурсивное обнаружение новых нод
+## Возможности
+- 🔍 автоматический опрос нод с заданным интервалом;
+- ➕ добавление пиров вручную через HTTP;
+- 🔄 рекурсивное расширение списка при каждом успешном опросе;
+- 🌐 небольшой REST API для чтения и управления списком.
 
 ## Требования
-
 - Go 1.21+
 - PostgreSQL 12+
 
-## Установка
+## Запуск
+1. Создайте базу данных (или используйте существующую):
+   ```sql
+   CREATE DATABASE orgon_map;
+   ```
+2. Настройте подключение через переменные окружения (пример ниже).
+3. Запустите сервис:
+   ```bash
+   export DB_USER=postgres
+   export DB_PASSWORD=secret
+   export SEED_NODES="gate.orgon.space:80,88.204.157.45:19888"
+   export LISTEN_ADDR=":8080"
+   export CRAWL_INTERVAL="30s"
 
-1. Клонируйте репозиторий
-2. Установите зависимости:
+   go run .
+   ```
+
+### Переменные окружения
+- `LISTEN_ADDR` — адрес HTTP-сервера (по умолчанию `:8080`);
+- `CRAWL_INTERVAL` — интервал опроса (`30s` по умолчанию);
+- `SEED_NODES` — стартовые пиры через запятую (`host:port`);
+- `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`, `DB_SSLMODE` — параметры PostgreSQL.
+
+## API
+
+| Метод (`GET`) | Путь | Описание |
+|---------------|------|----------|
+| `GET` | `/health` | Проверка здоровья |
+| `GET` | `/get` | Текущий список пиров |
+| `GET` | `/add/{host}:{port}` | Добавить один пир |
+| `GET` | `/add/[{"host":"...","port":...}, ...]` | Добавить несколько пиров (JSON-массив в пути, должен быть URL-экранирован) |
+| `GET` | `/delete/{host}:{port}` | Удалить пир |
+| `GET` | `/crawl` | Немедленно запустить дополнительный опрос |
+
+### Примеры
+
+Получить список пиров:
 ```bash
-go mod download
+curl http://localhost:8080/get
 ```
 
-3. Создайте базу данных PostgreSQL:
-```sql
-CREATE DATABASE orgon_map;
-```
-
-4. Настройте переменные окружения (опционально):
+Добавить пир:
 ```bash
-export DB_HOST=localhost
-export DB_PORT=5432
-export DB_USER=postgres
-export DB_PASSWORD=postgres
-export DB_NAME=orgon_map
+curl "http://localhost:8080/add/gate.orgon.space:80"
 ```
 
-5. Запустите сервис:
+Добавить несколько пиров (в пути используется URL-экранированный JSON):
 ```bash
-go run .
+curl "http://localhost:8080/add/%5B%7B%22host%22%3A%2288.204.157.45%22%2C%22port%22%3A19888%7D%2C%7B%22host%22%3A%2284.252.157.90%22%2C%22port%22%3A19888%7D%5D"
 ```
 
-## API Endpoints
-
-### Получить все пиры
+Удалить пир:
 ```bash
-GET http://localhost:8080/api/peers
+curl "http://localhost:8080/delete/gate.orgon.space:80"
 ```
 
-**Ответ:**
-```json
-{
-  "success": true,
-  "count": 5,
-  "peers": [...]
-}
-```
-
-### Добавить один пир
+Запустить незапланированный опрос:
 ```bash
-POST http://localhost:8080/api/peer
-Content-Type: application/json
-
-{
-  "host": "gate.orgon.space",
-  "port": 80
-}
-```
-
-### Добавить несколько пиров
-```bash
-POST http://localhost:8080/api/peers
-Content-Type: application/json
-
-{
-  "peers": [
-    {"host": "88.204.157.45", "port": 19888},
-    {"host": "84.252.157.90", "port": 19888}
-  ]
-}
-```
-
-Или добавить несколько пиров:
-```bash
-POST http://localhost:8080/api/peers
-Content-Type: application/json
-
-{
-  "peers": [
-    {"host": "gate.orgon.space", "port": 80},
-    {"host": "88.204.157.45", "port": 19888}
-  ]
-}
-```
-
-### Удалить пир
-```bash
-DELETE http://localhost:8080/api/peers/88.204.157.45/19888
-```
-
-### Health Check
-```bash
-GET http://localhost:8080/health
+curl http://localhost:8080/crawl
 ```
 
 ## Как это работает
+1. При старте сервис подключается к PostgreSQL и создаёт таблицу `peers`, если её ещё нет.
+2. Если указаны сиды, они добавляются в БД (локальные адреса игнорируются).
+3. Фоновый краулер опрашивает узлы каждые `CRAWL_INTERVAL`, обновляет данные и добавляет соседей.
+4. Все API-запросы выполняются методом `GET`, поэтому можно быстро проверять состояние через браузер или curl.
 
-1. **Старт**: При запуске сервис создает таблицы в БД (если их нет)
-2. **Добавление**: Вы добавляете первые пиры через API (они помечаются флагом `manual_added`)
-3. **Опрос**: Воркер каждый час опрашивает все пиры из БД
-4. **Обнаружение**: Новые пиры автоматически добавляются и тоже опрашиваются
-5. **Рекурсия**: Процесс повторяется для новых нод, строя карту всей сети
-
-## Структура БД
-
-```sql
-CREATE TABLE peers (
-    id SERIAL PRIMARY KEY,
-    host VARCHAR(255) NOT NULL,
-    port INTEGER NOT NULL,
-    node_id VARCHAR(255),
-    active BOOLEAN DEFAULT false,
-    manual_added BOOLEAN DEFAULT false,
-    last_checked TIMESTAMP,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE(host, port)
-);
-```
-
-## Примеры использования
-
-### Добавить первый пир:
-```bash
-curl -X POST http://localhost:8080/api/peers \
-  -H "Content-Type: application/json" \
-  -d '{"peer": {"host": "gate.orgon.space", "port": 80}}'
-```
-
-### Посмотреть все пиры:
-```bash
-curl http://localhost:8080/api/peers
-```
-
-### Удалить пир:
-```bash
-curl -X DELETE http://localhost:8080/api/peers/gate.orgon.space/80
-```
-
-## Логи
-
-Сервис выводит подробные логи о своей работе:
-- ✓ Успешные операции
-- ✗ Ошибки
-- → Процесс выполнения
-- + Новые пиры
-
-## Фильтрация
-
-Сервис автоматически игнорирует:
-- Локальные адреса (127.0.0.1, localhost)
-- Внутренние сети (10.x.x.x)
-
-## Разработка
-
+## Структура проекта
 ```
 orgon-map/
-├── app/              # Исходный код Go
-│   ├── main.go      # Точка входа
-│   ├── models.go    # Структуры данных
-│   ├── database.go  # Работа с БД
-│   ├── api.go       # HTTP API сервер
-│   └── worker.go    # Воркер опроса нод
-├── go.mod           # Go модули
-├── Dockerfile       # Docker образ
-└── *.md            # Документация
+├── main.go   # Весь код сервиса (API, краулер, работа с БД)
+├── go.mod
+├── go.sum
+└── README.md
 ```
+
+Завершайте процесс мягко (`Ctrl+C`) — сервис дождётся остановки HTTP-сервера и фонового краулера.
 
