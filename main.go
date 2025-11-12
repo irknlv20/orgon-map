@@ -33,15 +33,102 @@ type Peer struct {
 	DiscoveredAt time.Time  `json:"discovered_at"`
 	Failures     int        `json:"failures"`
 	LastError    string     `json:"last_error,omitempty"`
+	Lat          *float64   `json:"lat,omitempty"`
+	Lng          *float64   `json:"lng,omitempty"`
 }
 
 // PeerStore — хранилище пиров, работающее поверх PostgreSQL
 type PeerStore struct {
-	db *sql.DB
+	db     *sql.DB
+	client *http.Client
 }
 
 func NewPeerStore(db *sql.DB) *PeerStore {
-	return &PeerStore{db: db}
+	return &PeerStore{
+		db:     db,
+		client: &http.Client{Timeout: 10 * time.Second},
+	}
+}
+
+// geocodeIP пытается получить координаты для IP-адреса
+func (s *PeerStore) geocodeIP(ip string) (lat, lng *float64) {
+	// Попытка ipapi.co
+	if lat, lng := s.tryIPAPI(ip); lat != nil && lng != nil {
+		return lat, lng
+	}
+	// Фоллбэк на ipwho.is
+	if lat, lng := s.tryIPWho(ip); lat != nil && lng != nil {
+		return lat, lng
+	}
+	return nil, nil
+}
+
+// tryIPAPI запрашивает координаты через ipapi.co
+func (s *PeerStore) tryIPAPI(ip string) (lat, lng *float64) {
+	url := fmt.Sprintf("https://ipapi.co/%s/json/", ip)
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return nil, nil
+	}
+
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, nil
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, nil
+	}
+
+	var data struct {
+		Latitude  float64 `json:"latitude"`
+		Longitude float64 `json:"longitude"`
+	}
+
+	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+		return nil, nil
+	}
+
+	if data.Latitude != 0 || data.Longitude != 0 {
+		return &data.Latitude, &data.Longitude
+	}
+
+	return nil, nil
+}
+
+// tryIPWho запрашивает координаты через ipwho.is
+func (s *PeerStore) tryIPWho(ip string) (lat, lng *float64) {
+	url := fmt.Sprintf("https://ipwho.is/%s", ip)
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return nil, nil
+	}
+
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, nil
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, nil
+	}
+
+	var data struct {
+		Latitude  float64 `json:"latitude"`
+		Longitude float64 `json:"longitude"`
+	}
+
+	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+		return nil, nil
+	}
+
+	if data.Latitude != 0 || data.Longitude != 0 {
+		return &data.Latitude, &data.Longitude
+	}
+
+	return nil, nil
 }
 
 // Add добавляет пир (или обновляет существующий) и возвращает признак новой записи
@@ -114,7 +201,60 @@ func (s *PeerStore) Add(host string, port int, manual bool) (*Peer, bool, error)
 		peer.LastError = lastError.String
 	}
 
+	// Геокодирование для нового пира
+	if inserted {
+		go s.geocodeAndUpdatePeer(host, port)
+	}
+
 	return &peer, inserted, nil
+}
+
+// geocodeAndUpdatePeer геокодирует IP и обновляет координаты в БД
+func (s *PeerStore) geocodeAndUpdatePeer(host string, port int) {
+	lat, lng := s.geocodeIP(host)
+	if lat != nil && lng != nil {
+		_, err := s.db.Exec(`
+			UPDATE peers
+			SET lat = $1, lng = $2
+			WHERE host = $3 AND port = $4
+		`, lat, lng, host, port)
+		if err != nil {
+			log.Printf("store: geocode update %s:%d error: %v\n", host, port, err)
+		} else {
+			log.Printf("store: geocoded %s:%d -> lat: %.4f, lng: %.4f\n", host, port, *lat, *lng)
+		}
+	}
+}
+
+// GeocodeEmptyCoordinates геокодирует пиры без координат
+func (s *PeerStore) GeocodeEmptyCoordinates() {
+	rows, err := s.db.Query(`
+		SELECT host, port
+		FROM peers
+		WHERE lat IS NULL OR lng IS NULL
+		LIMIT 10
+	`)
+	if err != nil {
+		log.Printf("store: query empty coordinates error: %v\n", err)
+		return
+	}
+	defer rows.Close()
+
+	count := 0
+	for rows.Next() {
+		var host string
+		var port int
+		if err := rows.Scan(&host, &port); err != nil {
+			log.Printf("store: scan empty coordinates error: %v\n", err)
+			continue
+		}
+		count++
+		go s.geocodeAndUpdatePeer(host, port)
+	}
+
+	if count > 0 {
+		log.Printf("store: запущено геокодирование для %d пиров без координат\n", count)
+	}
 }
 
 // Delete удаляет пир и возвращает флаг, что запись существовала
@@ -152,7 +292,9 @@ func (s *PeerStore) List() []Peer {
 			last_checked,
 			discovered_at,
 			failures,
-			last_error
+			last_error,
+			lat,
+			lng
 		FROM peers
 		ORDER BY host, port`)
 	if err != nil {
@@ -168,6 +310,8 @@ func (s *PeerStore) List() []Peer {
 			nodeID      sql.NullString
 			lastChecked sql.NullTime
 			lastError   sql.NullString
+			lat         sql.NullFloat64
+			lng         sql.NullFloat64
 		)
 
 		if err := rows.Scan(
@@ -181,6 +325,8 @@ func (s *PeerStore) List() []Peer {
 			&p.DiscoveredAt,
 			&p.Failures,
 			&lastError,
+			&lat,
+			&lng,
 		); err != nil {
 			log.Printf("store: scan peer error: %v\n", err)
 			continue
@@ -195,6 +341,12 @@ func (s *PeerStore) List() []Peer {
 		}
 		if lastError.Valid {
 			p.LastError = lastError.String
+		}
+		if lat.Valid {
+			p.Lat = &lat.Float64
+		}
+		if lng.Valid {
+			p.Lng = &lng.Float64
 		}
 
 		result = append(result, p)
@@ -338,6 +490,9 @@ func (c *Crawler) scan() {
 	for _, peer := range peers {
 		c.crawlPeer(peer.Host, peer.Port)
 	}
+
+	// Геокодирование пиров с пустыми координатами
+	c.store.GeocodeEmptyCoordinates()
 }
 
 // crawlPeer выполняет HTTP-запрос к конкретной ноде и обрабатывает список соседей
@@ -711,11 +866,14 @@ CREATE TABLE IF NOT EXISTS peers (
 	discovered_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
 	failures INTEGER DEFAULT 0,
 	last_error TEXT,
+	lat DOUBLE PRECISION,
+	lng DOUBLE PRECISION,
 	UNIQUE(host, port)
 );
 
 CREATE INDEX IF NOT EXISTS idx_peers_host_port ON peers(host, port);
 CREATE INDEX IF NOT EXISTS idx_peers_last_checked ON peers(last_checked);
+CREATE INDEX IF NOT EXISTS idx_peers_coordinates ON peers(lat, lng);
 `
 
 	_, err := db.Exec(query)
@@ -730,7 +888,7 @@ func getEnv(key, fallback string) string {
 }
 
 func main() {
-	interval := 30 * time.Second
+	interval := 30 * time.Minute
 	if envInterval := os.Getenv("CRAWL_INTERVAL"); envInterval != "" {
 		if parsed, err := time.ParseDuration(envInterval); err == nil {
 			interval = parsed
@@ -746,7 +904,7 @@ func main() {
 		Host:     getEnv("DB_HOST", "localhost"),
 		Port:     getEnv("DB_PORT", "5432"),
 		User:     getEnv("DB_USER", "postgres"),
-		Password: getEnv("DB_PASSWORD", "postgres"),
+		Password: getEnv("DB_PASSWORD", "alibi300403"),
 		Name:     getEnv("DB_NAME", "orgon_map"),
 		SSLMode:  getEnv("DB_SSLMODE", "disable"),
 	})
