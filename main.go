@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"log"
 	"net"
@@ -192,6 +193,86 @@ func (s *PeerStore) Add(host string, port int, manual bool) (*Peer, bool, error)
 
 	if nodeID.Valid {
 		peer.NodeID = nodeID.String
+	}
+	if lastChecked.Valid {
+		t := lastChecked.Time
+		peer.LastChecked = &t
+	}
+	if lastError.Valid {
+		peer.LastError = lastError.String
+	}
+
+	// Геокодирование для нового пира
+	if inserted {
+		go s.geocodeAndUpdatePeer(host, port)
+	}
+
+	return &peer, inserted, nil
+}
+
+// AddWithNode добавляет пир (или обновляет существующий) и сразу сохраняет node_id/active
+func (s *PeerStore) AddWithNode(host string, port int, manual bool, nodeID string, active bool) (*Peer, bool, error) {
+	host = sanitizeHost(host)
+	if host == "" {
+		return nil, false, errors.New("host is empty")
+	}
+
+	if port <= 0 || port > 65535 {
+		return nil, false, fmt.Errorf("invalid port: %d", port)
+	}
+
+	if isLocalAddress(host) {
+		return nil, false, nil
+	}
+
+	query := `
+		INSERT INTO peers (host, port, manual_added, node_id, active)
+		VALUES ($1, $2, $3, NULLIF($4, ''), $5)
+		ON CONFLICT (host, port) DO UPDATE
+		SET manual_added = peers.manual_added OR EXCLUDED.manual_added,
+		    node_id = COALESCE(NULLIF(EXCLUDED.node_id, ''), peers.node_id),
+		    active = peers.active OR EXCLUDED.active
+		RETURNING 
+			id,
+			host,
+			port,
+			node_id,
+			active,
+			manual_added,
+			last_checked,
+			discovered_at,
+			failures,
+			last_error,
+			(xmax = 0) AS inserted
+	`
+
+	var (
+		peer        Peer
+		nodeIDNull  sql.NullString
+		lastChecked sql.NullTime
+		lastError   sql.NullString
+		inserted    bool
+	)
+
+	err := s.db.QueryRow(query, host, port, manual, nodeID, active).Scan(
+		&peer.ID,
+		&peer.Host,
+		&peer.Port,
+		&nodeIDNull,
+		&peer.Active,
+		&peer.Manual,
+		&lastChecked,
+		&peer.DiscoveredAt,
+		&peer.Failures,
+		&lastError,
+		&inserted,
+	)
+	if err != nil {
+		return nil, false, err
+	}
+
+	if nodeIDNull.Valid {
+		peer.NodeID = nodeIDNull.String
 	}
 	if lastChecked.Valid {
 		t := lastChecked.Time
@@ -539,7 +620,7 @@ func (c *Crawler) crawlPeer(host string, port int) {
 			continue
 		}
 
-		if _, added, err := c.store.Add(discoveredHost, candidate.Port, false); err == nil && added {
+		if _, added, err := c.store.AddWithNode(discoveredHost, candidate.Port, false, candidate.NodeID, candidate.Active); err == nil && added {
 			log.Printf("crawler: найден новый пир %s:%d (через %s:%d)\n", discoveredHost, candidate.Port, host, port)
 		}
 	}
@@ -560,7 +641,9 @@ func (a *apiServer) router() http.Handler {
 	mux.HandleFunc("/add/", a.handleAdd)
 	mux.HandleFunc("/delete", a.handleDelete)
 	mux.HandleFunc("/delete/", a.handleDelete)
-	mux.HandleFunc("/crawl", a.handleCrawl)
+	if a.crawler != nil {
+		mux.HandleFunc("/crawl", a.handleCrawl)
+	}
 	return mux
 }
 
@@ -888,6 +971,15 @@ func getEnv(key, fallback string) string {
 }
 
 func main() {
+	// Опция включения краулера: CLI-флаг -crawler и/или переменная окружения ENABLE_CRAWLER
+	crawlerDefault := false
+	if v := os.Getenv("ENABLE_CRAWLER"); v != "" {
+		l := strings.ToLower(v)
+		crawlerDefault = l == "1" || l == "true" || l == "yes" || l == "on"
+	}
+	enableCrawler := flag.Bool("crawler", crawlerDefault, "start background crawler")
+	flag.Parse()
+
 	interval := 30 * time.Minute
 	if envInterval := os.Getenv("CRAWL_INTERVAL"); envInterval != "" {
 		if parsed, err := time.ParseDuration(envInterval); err == nil {
@@ -931,13 +1023,22 @@ func main() {
 		}
 	}
 
-	crawler := NewCrawler(store, interval)
-	crawler.Start()
-	defer crawler.Stop()
-
-	api := &apiServer{
-		store:   store,
-		crawler: crawler,
+	var api *apiServer
+	if *enableCrawler {
+		crawler := NewCrawler(store, interval)
+		crawler.Start()
+		defer crawler.Stop()
+		log.Println("crawler: включен")
+		api = &apiServer{
+			store:   store,
+			crawler: crawler,
+		}
+	} else {
+		log.Println("crawler: выключен (API-only режим)")
+		api = &apiServer{
+			store:   store,
+			crawler: nil,
+		}
 	}
 
 	server := &http.Server{
